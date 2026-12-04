@@ -10,6 +10,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -139,6 +140,52 @@ def _proc_running(pattern):
         return False
 
 
+# ---------- 远程控制通道 ----------
+# 本机作为受控端时, 注册的 WS 隧道经 relay 转发并记入日志: 开 = "-> HTTP/1.1 101", 闭 = "隧道结束"。
+# Windows 没有独立 daemon —— 由桌面端内嵌的 app-server 注册, 故不查进程, 以隧道为准。
+_RC_PREFIX = b'WS /wham/remote/control/server'
+_RC_CLOSED = '隧道结束'.encode()
+_rc_lock = threading.Lock()
+_rc = {'off': 0, 'live': False, 'ended': 0.0}   # off: relay 日志已读偏移; ended: 隧道最近断开的时刻
+
+
+def _remote_control_up():
+    """受控端注册 WS 隧道是否存活: 增量读 relay 日志跟踪开/闭 (首次全量定位最近事件)。
+    relay 重启后旧隧道随之失效却不会留"隧道结束"记录, 以其启动日志行为界;
+    断开后 60s 宽限: 客户端数秒内会重连, 状态不抖动。"""
+    p = os.path.join(paths.LOGS_DIR, 'relay-access.log')
+    with _rc_lock:
+        first = _rc['off'] == 0
+        try:
+            with open(p, 'rb') as f:
+                if os.fstat(f.fileno()).st_size < _rc['off']:   # 日志被截断/轮转: 从头重判
+                    _rc.update(off=0, live=False)
+                    first = True
+                f.seek(_rc['off'])
+                data = f.read()
+        except OSError:
+            return False
+        data = data[:data.rfind(b'\n') + 1]                    # 只处理完整行
+        _rc['off'] += len(data)
+        for line in data.split(b'\n'):
+            body = line[9:]                                    # 去掉 HH:MM:SS 前缀
+            ev = None
+            if body.startswith(_RC_PREFIX):
+                if b'-> HTTP/1.1 101' in body:
+                    ev = 'open'
+                elif _RC_CLOSED in body:
+                    ev = 'close'
+            elif body.startswith(b'relay TLS :'):
+                ev = 'close'                                   # relay (重)启动: 之前的隧道已失效
+            if ev == 'open':
+                _rc['live'] = True
+            elif ev == 'close':
+                _rc['live'] = False
+                if not first:
+                    _rc['ended'] = time.time()                 # 增量读到的断开才是"刚断开"
+    return _rc['live'] or time.time() - _rc['ended'] < 60
+
+
 # ---------- 状态 ----------
 
 def collect_status():
@@ -156,7 +203,7 @@ def collect_status():
     ]
     rc = cfg.get('remote_control')
     if rc:
-        rows.append(('daemon', '远程控制 Daemon', _proc_running('app-server --remote-control')))
+        rows.append(('daemon', '远程控制', _remote_control_up()))
     return [{'id': i, 'name': n, 'state': 'ok' if ok else 'down'} for i, n, ok in rows]
 
 

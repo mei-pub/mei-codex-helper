@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
-"""MeiCodexHelper Windows 单文件主程序 (GUI + 全部内核服务同进程)
+r"""MeiCodexHelper Windows 单文件主程序 (GUI + 全部内核服务同进程)
 
 形态: 一个 exe 携带一切 ——
   托盘/窗口 GUI (tkinter+pystray) + Relay/tlsproxy 以线程方式内嵌运行
   + 内置安装器(证书信任/自启动注册表/~.codex 接入) + 看门狗定时器。
 首次运行自动安装; 无需任何脚本与外部 Python。
+运行目录: 引导器自解压到 %LOCALAPPDATA%\MeiCodexHelper\runtime (build.py RUNTIME_TMPDIR),
+退出自动清除 —— 运行期强依赖的文件不放 %TEMP% (长驻期间会被清理工具扫空)。
 """
 import json
 import os
@@ -224,6 +226,7 @@ class Installer:
     @classmethod
     def uninstall(cls):
         cls.remove_autostart()
+        clean_stale_runtime()  # 运行目录缓存不是用户数据: 卸载不留 (当前实例自己的由引导器退出时删)
         subprocess.run(['certutil', '-user', '-delstore', 'Root', CA_CN],
                        capture_output=True, creationflags=CREATE_NO_WINDOW)
         ct = os.path.join(paths.codex_home(), 'config.toml')
@@ -694,12 +697,36 @@ def single_instance_lock():
         return None
 
 
+def clean_stale_runtime():
+    """回收残留的单文件运行目录。运行目录在持久位置 (build.py RUNTIME_TMPDIR), 不再有
+    %TEMP% 的系统清理兜底: 强杀/断电时引导器来不及删除的 _MEI* 由下次启动清掉。
+    仅持单实例锁的实例调用; 跳过自身与刚创建的目录 (并发二次启动的实例会自行退出并清理)。"""
+    if not IS_FROZEN or not os.path.basename(sys._MEIPASS).startswith('_MEI'):
+        return
+    import shutil
+    root = os.path.dirname(sys._MEIPASS)
+    mine = os.path.basename(sys._MEIPASS)
+    cutoff = time.time() - 600
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for n in names:
+        p = os.path.join(root, n)
+        try:
+            if n.startswith('_MEI') and n != mine and os.path.getmtime(p) < cutoff:
+                shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def main():
     lock = single_instance_lock()
     if lock is None:
         root = tk.Tk(); root.withdraw()
         messagebox.showinfo('MeiCodexHelper', '已在运行 (见系统托盘)')
         return
+    clean_stale_runtime()
     Installer.ensure_dirs()
     first_run = Installer.ensure_config()
     Installer.ensure_certs()

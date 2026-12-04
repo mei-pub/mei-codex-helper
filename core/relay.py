@@ -15,6 +15,8 @@ import threading
 import queue
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from curl_cffi import requests as cr
+from curl_cffi.curl import CurlError
+from curl_cffi.const import CurlECode
 
 # ---------- 配置 ----------
 import sys as _sys
@@ -92,6 +94,14 @@ def upstream_call(fn):
     if 'error' in job:
         raise job['error']
     return job['result']
+
+# 连接尚未建立就失败 (请求还没发出): 7 连不上代理, 35 TLS 握手被断 (代理节点拨号失败等)
+_NOT_SENT = (CurlECode.COULDNT_CONNECT, CurlECode.SSL_CONNECT_ERROR)
+
+
+def _not_sent(e):
+    return isinstance(e, CurlError) and e.code in _NOT_SENT
+
 
 for _ in range(UPSTREAM_WORKERS):
     threading.Thread(target=_upstream_worker, daemon=True).start()
@@ -292,16 +302,25 @@ class Relay(BaseHTTPRequestHandler):
                              data=body, proxies=PROXIES, impersonate=IMPERSONATE,
                              allow_redirects=False, timeout=300)  # 生图等长任务余量
             return r.status_code, list(r.headers.items()), r.content or b''
-        try:
-            status, up_headers, payload = upstream_call(_fetch)
-        except Exception as e:
-            log(f'{self.command} {self.path} -> 上游异常 {type(e).__name__}: {str(e)[:80]}')
-            self.send_response(502)
-            self.send_header('Content-Length', '0')
-            self.send_header('Connection', 'close')
-            self.end_headers()
-            self.close_connection = True
-            return
+        t0 = time.time()
+        for attempt in (0, 1):
+            try:
+                status, up_headers, payload = upstream_call(_fetch)
+                if attempt:
+                    log(f'{self.command} {self.path} -> 上游首连失败, 重试成功')
+                break
+            except Exception as e:
+                # 连接未建立即失败 (curl 7/35): 请求还没发出, 立即重试一次不会重复提交 ——
+                # 代理节点偶发拨号失败 (日志里的 curl (35)) 对客户端透明; 持续故障及其它错误照常 502
+                if attempt or not _not_sent(e):
+                    log(f'{self.command} {self.path} -> 上游异常 {type(e).__name__}: {str(e)[:80]} '
+                        f'[{int((time.time() - t0) * 1000)}ms{" 重试后" if attempt else ""}]')
+                    self.send_response(502)
+                    self.send_header('Content-Length', '0')
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    self.close_connection = True
+                    return
         log(f'{self.command} {self.path} -> {status} ' + ' '.join(diag))
         _cb_record(self.path, status)
         ct_full = next((v for k, v in up_headers if k.lower() == 'content-type'), '')

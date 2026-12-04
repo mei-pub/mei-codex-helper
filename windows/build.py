@@ -52,6 +52,13 @@ ico.save('assets/icon.ico', sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128,
 ico.resize((64, 64)).save('assets/tray.png')
 print('icons ok')
 
+# 单文件 exe 的自解压运行目录: 持久的用户目录, 而非引导器默认的 %TEMP%。
+# 运行期强依赖 (certifi 根证书/core 源码/Tk 脚本库/assets/DLL) 全部在这里; 长驻进程
+# 存活期间 %TEMP% 会被系统/清理工具扫空, 未锁定的数据文件先丢 -> 之后新的上游 TLS
+# 握手全部 curl (77)、内核无法重载、Tk 对话框缺脚本。引导器自行展开 %VAR% 并建目录树;
+# 强杀/断电残留的 _MEI* 引导器不回收, 由 app.py 启动时清理
+RUNTIME_TMPDIR = r'%LOCALAPPDATA%\MeiCodexHelper\runtime'
+
 # 单文件 exe: GUI + 内核(core 以数据打包, 运行时 _MEIPASS/core 导入)
 # core/*.py 不参与 PyInstaller 静态分析, 其依赖 (含 http.server 等按需打包的标准库) 须逐一声明
 sep = ';' if os.name == 'nt' else ':'
@@ -65,6 +72,7 @@ hidden = [
 ]
 cmd = [sys.executable, '-m', 'PyInstaller', '--onefile', '--windowed', '--noconfirm', '--clean',
        '--name', 'MeiCodexHelper', '--icon', 'assets/icon.ico',
+       '--runtime-tmpdir', RUNTIME_TMPDIR,
        f'--add-data', f'..{os.sep}core{sep}core',
        f'--add-data', f'assets{sep}assets']
 for m in hidden:
