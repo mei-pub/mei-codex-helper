@@ -234,23 +234,32 @@ class Relay(BaseHTTPRequestHandler):
         if rest:
             self.connection.sendall(rest)
 
-        def pump(a, b):
+        t0 = time.time()
+        ended = []      # 先结束的一侧: client=本地客户端先断(超时放弃/退出), upstream=上游或代理链路先断
+        _lk = threading.Lock()
+
+        def pump(src, dst, side):
+            reason = 'eof'
             try:
                 while True:
-                    d = a.recv(65536)
+                    d = src.recv(65536)
                     if not d:
                         break
-                    b.sendall(d)
-            except OSError:
-                pass
+                    dst.sendall(d)
+            except OSError as e:
+                reason = type(e).__name__
             finally:
+                with _lk:
+                    ended.append(f'{side}({reason})')
                 try:
-                    b.shutdown(socket.SHUT_WR)
+                    dst.shutdown(socket.SHUT_WR)
                 except OSError:
                     pass
-        t1 = threading.Thread(target=pump, args=(self.connection, tls), daemon=True)
-        t2 = threading.Thread(target=pump, args=(tls, self.connection), daemon=True)
+        t1 = threading.Thread(target=pump, args=(self.connection, tls, 'client'), daemon=True)
+        t2 = threading.Thread(target=pump, args=(tls, self.connection, 'upstream'), daemon=True)
         t1.start(); t2.start(); t1.join(); t2.join()
+        # 远程控制等长连接的掉线分诊: 隧道由哪一侧、因何结束
+        log(f'WS {self.path} 隧道结束 {int(time.time() - t0)}s 先断={ended[0] if ended else "?"}')
         self.close_connection = True
 
     def _relay(self):

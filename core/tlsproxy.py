@@ -43,6 +43,23 @@ _mitm_lock = threading.Lock()
 _mitm_cache = {}            # host -> (certfile, keyfile)
 
 
+def _mitm_cert_usable(cert_p, ca_cert):
+    """缓存的 MITM 证书须由当前 CA 签发且带 SKI/AKI: rustls(codex) 严格校验会拒绝
+    缺 AKI 的叶证书 (同 certs.py), CA 重新生成后旧缓存也必须重签。"""
+    try:
+        from cryptography import x509 as _x
+        from cryptography.hazmat.primitives.asymmetric import padding as _pad
+        from cryptography.x509.oid import ExtensionOID as _eo
+        cert = _x.load_pem_x509_certificate(open(cert_p, 'rb').read())
+        for oid in (_eo.SUBJECT_KEY_IDENTIFIER, _eo.AUTHORITY_KEY_IDENTIFIER):
+            cert.extensions.get_extension_for_oid(oid)
+        ca_cert.public_key().verify(cert.signature, cert.tbs_certificate_bytes,
+                                    _pad.PKCS1v15(), cert.signature_hash_algorithm)
+        return True
+    except Exception:
+        return False
+
+
 def _mitm_cert_paths(host):
     with _mitm_lock:
         if host in _mitm_cache:
@@ -50,14 +67,13 @@ def _mitm_cert_paths(host):
         cdir = os.path.join(AS_DIR, 'certs')
         cert_p = os.path.join(cdir, f'mitm-{host}.pem')
         key_p = os.path.join(cdir, f'mitm-{host}.key')
-        if not os.path.exists(cert_p):
-            import datetime
-            from cryptography import x509 as _x
+        import datetime
+        from cryptography import x509 as _x
+        ca_cert = _x.load_pem_x509_certificate(open(os.path.join(cdir, 'ca.pem'), 'rb').read())
+        if not (os.path.exists(cert_p) and os.path.exists(key_p) and _mitm_cert_usable(cert_p, ca_cert)):
             from cryptography.hazmat.primitives import hashes as _h, serialization as _s
             from cryptography.hazmat.primitives.asymmetric import rsa as _rsa
             from cryptography.x509.oid import NameOID as _n
-            import ipaddress as _ip
-            ca_cert = _x.load_pem_x509_certificate(open(os.path.join(cdir, 'ca.pem'), 'rb').read())
             from cryptography.hazmat.primitives.serialization import load_pem_private_key
             ca_priv = load_pem_private_key(open(os.path.join(cdir, 'ca.key'), 'rb').read(), password=None)
             key = _rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -74,6 +90,12 @@ def _mitm_cert_paths(host):
                                                content_commitment=False, key_encipherment=True,
                                                data_encipherment=False, key_agreement=False,
                                                encipher_only=False, decipher_only=False), critical=True)
+                    .add_extension(_x.ExtendedKeyUsage([_x.oid.ExtendedKeyUsageOID.SERVER_AUTH]),
+                                   critical=False)
+                    .add_extension(_x.SubjectKeyIdentifier.from_public_key(key.public_key()),
+                                   critical=False)
+                    .add_extension(_x.AuthorityKeyIdentifier.from_issuer_public_key(ca_cert.public_key()),
+                                   critical=False)
                     .add_extension(_x.SubjectAlternativeName([_x.DNSName(host)]), critical=False)
                     .sign(ca_priv, _h.SHA256()))
             open(cert_p, 'wb').write(cert.public_bytes(_s.Encoding.PEM))
@@ -83,23 +105,10 @@ def _mitm_cert_paths(host):
         return _mitm_cache[host]
 
 
-_MITM_SESS = None
-_MITM_SESS_LOCK = threading.Lock()
-
-
-def _mitm_session():
-    """长生命周期会话: 经本地 relay 转发(复用其上游连接池, 无需新握手)"""
-    global _MITM_SESS
-    with _MITM_SESS_LOCK:
-        if _MITM_SESS is None:
-            from curl_cffi import requests as _cr
-            _MITM_SESS = _cr.Session()
-        return _MITM_SESS
-
-
 def _mitm_upstream_request(method, path, headers_lines, body):
     """解密后的明文请求 -> 本地 relay(连接池+Safari) -> 真实上游 -> (status, headers, body)
-    直接经 socks 的路径保留为回退(出口新握手可用时)。"""
+    直接经 socks 的路径保留为回退(出口新握手可用时)。
+    curl_cffi 的 Session 非线程安全 (见 relay.py 会话池注释): 每请求独占一个 Session, 用完即关。"""
     from curl_cffi import requests as _cr
     hs = {'Host': MITM_UP_HOST}
     for l in headers_lines:
@@ -112,19 +121,20 @@ def _mitm_upstream_request(method, path, headers_lines, body):
             continue
         hs[k] = v.strip()
     ca = os.path.join(AS_DIR, 'certs', 'ca.pem')
-    sess = _mitm_session()
+    sess = _cr.Session()
     try:
-        r = sess.request(method, f'https://127.0.0.1:{RELAY_TLS_PORT}{path}', headers=hs, data=body,
-                         verify=ca, allow_redirects=False, timeout=300)
+        try:
+            r = sess.request(method, f'https://127.0.0.1:{RELAY_TLS_PORT}{path}', headers=hs, data=body,
+                             verify=ca, allow_redirects=False, timeout=300)
+        except Exception:
+            # 回退: 出口直连(新握手可用时)
+            r = sess.request(method, f'https://{MITM_UP_HOST}{path}', headers=hs, data=body,
+                             proxies={'http': f'socks5h://{SOCKS[0]}:{SOCKS[1]}',
+                                      'https': f'socks5h://{SOCKS[0]}:{SOCKS[1]}'},
+                             impersonate=MITM_IMPERSONATE, allow_redirects=False, timeout=300)
         return r.status_code, list(r.headers.items()), r.content or b''
-    except Exception:
-        # 回退: 出口直连(新握手可用时)
-        sess2 = _cr.Session()
-        r = sess2.request(method, f'https://{MITM_UP_HOST}{path}', headers=hs, data=body,
-                          proxies={'http': f'socks5h://{SOCKS[0]}:{SOCKS[1]}',
-                                   'https': f'socks5h://{SOCKS[0]}:{SOCKS[1]}'},
-                          impersonate=MITM_IMPERSONATE, allow_redirects=False, timeout=300)
-        return r.status_code, list(r.headers.items()), r.content or b''
+    finally:
+        sess.close()
 
 
 def _mitm_serve(conn, host):
@@ -134,7 +144,10 @@ def _mitm_serve(conn, host):
     ctx.load_cert_chain(cert_p, key_p)
     try:
         tls = ctx.wrap_socket(conn, server_side=True)
-    except (ssl.SSLError, OSError):
+    except ssl.SSLEOFError:
+        return  # 连接即断 (探测/客户端放弃), 非握手错误
+    except (ssl.SSLError, OSError) as e:
+        log(f'MITM {host} 握手失败: {type(e).__name__} {str(e)[:70]}')  # 客户端拒绝本地 CA 签发的证书等
         return
     # 升级为 WS 的 CONNECT 命中 MITM 时: 转原始隧道 (Safari 无法承载 WS)
     def _maybe_ws(first_req):
@@ -174,18 +187,34 @@ def _mitm_serve(conn, host):
             upctx = ssl.create_default_context()
             uptls = upctx.wrap_socket(up, server_hostname=host)
             uptls.sendall(head + b'\r\n\r\n' + body[:clen])  # head 已是 bytes
-            def _p(a, b):
+            # handle() 入口的 20s 读超时仍挂在 tls 上 (settimeout(None) 在其之后才执行):
+            # 长连接桥须转阻塞, 否则静默 20s 即被掐断, 同 handle() 的 CONNECT 隧道
+            tls.settimeout(None)
+            t0 = time.time()
+            ended = []
+            _lk = threading.Lock()
+
+            def _p(a, b, side):
+                reason = 'eof'
                 try:
                     while True:
                         d = a.recv(65536)
                         if not d:
                             break
                         b.sendall(d)
-                except OSError:
-                    pass
-            t1 = threading.Thread(target=_p, args=(tls, uptls), daemon=True)
-            t2 = threading.Thread(target=_p, args=(uptls, tls), daemon=True)
+                except OSError as e:
+                    reason = type(e).__name__
+                finally:
+                    with _lk:
+                        ended.append(f'{side}({reason})')
+                    try:
+                        b.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+            t1 = threading.Thread(target=_p, args=(tls, uptls, 'client'), daemon=True)
+            t2 = threading.Thread(target=_p, args=(uptls, tls, 'upstream'), daemon=True)
             t1.start(); t2.start(); t1.join(); t2.join()
+            log(f'MITM WS {path} 隧道结束 {int(time.time() - t0)}s 先断={ended[0] if ended else "?"}')
             return
         # 普通请求: Safari 指纹转发
         try:
@@ -309,6 +338,10 @@ def handle(conn):
                 nxt = b''
             if nxt == bytes([0x16]):   # 隧道内 TLS: 走 MITM
                 log(f'CONNECT {host}:{port} [MITM]')
+                try:
+                    up.close()  # MITM 自建上游: 立即释放上面为普通隧道预拨的连接 (长连接期间不再白占代理链路)
+                except OSError:
+                    pass
                 _mitm_serve(conn, host)
                 return
         log(f'CONNECT {host}:{port} ({"TLS" if first == bytes([0x16]) else "plain"})')

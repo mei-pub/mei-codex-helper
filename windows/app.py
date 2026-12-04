@@ -274,6 +274,7 @@ def launch_chatgpt():
     env = dict(os.environ)
     env.update({'HTTPS_PROXY': cp, 'https_proxy': cp, 'ALL_PROXY': socks,
                 'NO_PROXY': 'localhost,127.0.0.1,::1',
+                'NODE_USE_ENV_PROXY': '1',  # 桌面端 Node 层默认不认代理环境变量会直连 (与 mac 同)
                 'SSL_CERT_FILE': ca, 'CODEX_CA_CERTIFICATE': ca, 'NODE_EXTRA_CA_CERTS': ca,
                 'WS_PROXY': cp, 'WSS_PROXY': cp})
     subprocess.Popen([exe, f'--proxy-server={socks}'], env=env)
