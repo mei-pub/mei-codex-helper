@@ -63,7 +63,11 @@ def _cb_blocked(path):
         st = _CB.get(path.split('?')[0])
         return bool(st and st[1] > time.time())
 
-def _cb_record(path, status):
+def _cb_record(path, status, authed=True):
+    # 无鉴权请求 (看门狗/诊断对 accounts/check 的探活必然 401) 不计入:
+    # 熔断针对的是带凭据的客户端重试风暴, 探活不是, 否则日志里每轮巡检都报一次假的「熔断开启」
+    if not authed:
+        return
     key = path.split('?')[0]
     with _CB_LOCK:
         st = _CB.setdefault(key, [0, 0.0])
@@ -287,6 +291,7 @@ class Relay(BaseHTTPRequestHandler):
         up_path = map_path(self.path)
         headers = {}
         diag = []
+        authed = False
         for k, v in self.headers.items():
             if k.lower() in SKIP_REQ:
                 continue
@@ -297,6 +302,8 @@ class Relay(BaseHTTPRequestHandler):
                 diag.append('auth=' + v[:12])
             elif lk == 'cookie':
                 diag.append('cookie=' + str(len(v)) + 'B')
+            if lk in ('authorization', 'cookie'):
+                authed = True
         def _fetch(sess):
             r = sess.request(self.command, UP + up_path, headers=headers,
                              data=body, proxies=PROXIES, impersonate=IMPERSONATE,
@@ -322,7 +329,7 @@ class Relay(BaseHTTPRequestHandler):
                     self.close_connection = True
                     return
         log(f'{self.command} {self.path} -> {status} ' + ' '.join(diag))
-        _cb_record(self.path, status)
+        _cb_record(self.path, status, authed)
         ct_full = next((v for k, v in up_headers if k.lower() == 'content-type'), '')
         # 统一缓冲响应; JSON 额外重写 websocket_url 到本地隧道
         if 'json' in ct_full.lower():
