@@ -32,6 +32,7 @@ CERT = os.path.join(CERTS, 'cert.pem')
 KEY = os.path.join(CERTS, 'key.pem')
 LOG = os.path.join(AS_DIR, 'logs', 'tlsproxy.log')
 LISTEN = ('127.0.0.1', LISTEN_PORT)
+WS_HANDSHAKE_TIMEOUT = 30   # 秒; 仅用于读上游 WS 握手响应, 之后转阻塞透传
 
 
 # ---------- MITM (chatgpt.com 专用) ----------
@@ -137,6 +138,18 @@ def _mitm_upstream_request(method, path, headers_lines, body):
         sess.close()
 
 
+def _api_path(path):
+    """与 relay.map_path 同构: 把裸 API 路径规整到 /backend-api 前缀。
+    base_url 用真实域时, 客户端发出的是 /wham/… 这类裸路径 —— HTTP 请求经 relay 会被补前缀,
+    而 WS 握手是原样转发: 不补就落到网页前端, 上游回 200 而非 101
+    (受控端注册 WS 因此握手失败、refresh→重连循环)。"""
+    if path.startswith('/api/'):
+        path = path[4:]
+    if not path.startswith('/.well-known') and not path.startswith('/backend-api'):
+        path = '/backend-api' + path
+    return path
+
+
 def _mitm_serve(conn, host):
     """MITM 主循环: TLS 解密 -> HTTP 请求转发; WebSocket 升级则转原始隧道"""
     cert_p, key_p = _mitm_cert_paths(host)
@@ -183,15 +196,42 @@ def _mitm_serve(conn, host):
         buf = body[clen:]
         if _maybe_ws(head):
             # WS: 桥接到真实 host 的 TLS, 原样转发握手, 101 及后续帧双向透传
-            up = socks5_connect(host, 443)
-            upctx = ssl.create_default_context()
-            uptls = upctx.wrap_socket(up, server_hostname=host)
-            uptls.sendall(head + b'\r\n\r\n' + body[:clen])  # head 已是 bytes
-            # handle() 入口的 20s 读超时仍挂在 tls 上 (settimeout(None) 在其之后才执行):
-            # 长连接桥须转阻塞, 否则静默 20s 即被掐断, 同 handle() 的 CONNECT 隧道
-            tls.settimeout(None)
+            # (仅请求行的路径按 _api_path 规整, 其余头部不动)
+            up_head = ('\r\n'.join([f'{method} {_api_path(path)} {parts[2]}'] + lines[1:])).encode('latin1')
             t0 = time.time()
-            ended = []
+            try:
+                up = socks5_connect(host, 443)
+                uptls = ssl.create_default_context().wrap_socket(up, server_hostname=host)
+                uptls.sendall(up_head + b'\r\n\r\n' + body[:clen])
+                # 握手响应先限时读到状态行再转透传 (对齐 relay 的 "WS … -> 101"):
+                # 远程控制等连接失败时, 日志里能看到上游的真实回应 (401/403/429…) 而非只有"隧道结束"
+                uptls.settimeout(WS_HANDSHAKE_TIMEOUT)
+                rbuf = b''
+                while b'\r\n\r\n' not in rbuf:
+                    d = uptls.recv(65536)
+                    if not d:
+                        raise OSError('上游在握手响应前断开')
+                    rbuf += d
+            except OSError as e:
+                # socket.timeout / SSLError 均为 OSError 子类; 给客户端一个明确的 502 而非直接断开
+                try:
+                    tls.sendall(b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+                except OSError:
+                    pass
+                log(f'MITM WS {path} -> 上游失败 {type(e).__name__}: {str(e)[:70]} '
+                    f'[{int((time.time() - t0) * 1000)}ms]')
+                return
+            status_line = rbuf.split(b'\r\n', 1)[0].decode('latin1', 'replace')[:40]
+            log(f'MITM WS {path} -> {status_line} [{int((time.time() - t0) * 1000)}ms]')
+            # 长连接桥须全程阻塞: CONNECT 入口处 handle() 的 20s 读超时仍挂在 tls 上
+            # (其 settimeout(None) 排在本函数返回之后, 到不了这里), 静默 20s 即被掐断
+            tls.settimeout(None)
+            uptls.settimeout(None)
+            try:
+                tls.sendall(rbuf)
+            except OSError:
+                return  # 客户端在等握手响应期间已放弃
+            ended = []      # 先结束的一侧: client=本地客户端先断(超时放弃/退出), upstream=上游或代理链路先断
             _lk = threading.Lock()
 
             def _p(a, b, side):

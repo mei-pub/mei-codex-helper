@@ -83,6 +83,29 @@ windows/            Windows 平台层 (Preview)
 >
 > Windows 上的「远程控制」状态反映本机作为受控端的注册通道是否在线：没有独立 daemon，由桌面端内嵌的 app-server 注册，桌面端关闭即显示停止。
 
+## 远程控制（Codex Remote Control）
+
+同一个开关 `remote_control` 背后有两种角色，链路并不相同：
+
+| 角色 | 发起方 | 走哪条链路 | 本工具做的事 |
+|---|---|---|---|
+| **受控端**（本机被其它设备控制） | app-server 的 `/wham/remote/control/server` 注册 WS | relay WS 隧道 / MITM WS 桥出海 | macOS：独立「远程控制 Daemon」，由 launchd `KeepAlive` 托管（登录自启、退出即拉起）；Windows：桌面端内嵌的 app-server 自行注册 |
+| **控制器**（本机控制其它设备） | 桌面端 Node 进程的 `/codex/remote/control/client` WS | **不经过本工具**（直连 `chatgpt.com:443`） | 无，见下 |
+
+macOS 的 Daemon 用独立的 `CODEX_HOME`（`~/.codex-daemon-home`），并把代理 / CA 变量**显式写进 launchd 的启动环境**。只放一份 `.env` 是不够的：codex 会按 `.env` 走代理，但 HTTP 客户端判断 CA 覆盖（`CODEX_CA_CERTIFICATE` / `SSL_CERT_FILE`）看的是进程环境——缺了就只用系统根证书、不信任本地 MITM CA，而模型列表这类写死真实域的请求（不看 `chatgpt_base_url`）会握手失败，日志表现为周期性的 `failed to refresh available models`。
+
+### 本机作为控制器：为什么本工具接管不了
+
+授权（enroll / refresh）请求走桌面端自身的网络栈，所以能成功；但控制器 WS 由桌面端 Node 进程里的 `ws` 库发起且不传 agent —— `ws` 自带 `createConnection`，Node 对这种请求一律直连，无视 `NODE_USE_ENV_PROXY` 和任何代理环境变量。直连不通时，就会在**授权成功后**反复 `Opening handshake has timed out`（或 TLS 握手被断开）。
+
+把这条连接改道到本地中继也不行：设备密钥挑战里的 origin 被两头钉死在真实域上（2026-12-08 对着当前版本的桌面端实测）。
+
+- **桌面端这一头**：带鉴权的后端请求一律被改写到 app-server 报告的工作区路由源（`account/read` 的 `backendOrigin`，普通账号即 `chatgpt_base_url` 的源）上，挑战里的 `targetOrigin` 必须与它完全一致，否则桌面端拒签。
+- **服务端这一头**：验证签名时要求 origin 等于它下发的真实域。把 `chatgpt_base_url` 指到本地中继、由中继把挑战改写成本地源，桌面端会签名，但服务端回 `403 device key signed payload mismatch`。
+- **进程内**：桌面端打包时关闭了 Electron 的 `NODE_OPTIONS` 与 `NODE_EXTRA_CA_CERTS`（fuse），既无法 `--require` 注入钩子，也没法让它信任本地 MITM 的证书。
+
+所以这条 WS 只能真的连到 `chatgpt.com:443`，**通不通取决于桌面端的直连**；本工具不接管这条连接，也不改动系统网络。菜单「诊断」会实测这条直连并给出结论。受控端（Daemon）不受影响。
+
 ## 可配置项
 
 设置界面可视化编辑，多方案存于 `profiles/`，启用者写入 `config.json`：
@@ -115,4 +138,7 @@ python windows/build.py                        # Windows (需 Python 3.11+)
 | 诊断显示上游代理停止 | 确认代理客户端运行、端口一致 | 上游环境未启动或端口不匹配 |
 | Unusual activity 风控 | 熔断日志 | 客户端重试风暴（熔断器会自动拦截）→ 冷却后重新登录 |
 | 切换账号后远程控制异常 | 控制台重启 Daemon | daemon 内存残留旧账号 token |
+| 远程控制 Daemon 一直「停止」 | 面板状态 / `logs/remote-control.err` | 旧版 daemon 是无人看管的后台进程，一旦退出（如 codex 更新器重启它之后没有重新拉起）就不再起来 → 重跑「安装/修复」，改由 launchd 托管 |
+| 远程控制 Daemon 日志周期性 `failed to refresh available models` | `logs/remote-control.err` | daemon 启动环境缺代理 / CA 变量（旧版 plist）→ 重跑「安装/修复」或重启服务 |
+| 远程控制授权成功但连接失败（`Opening handshake has timed out`） | 「诊断 → 本机作为控制器」、桌面端日志 `~/Library/Logs/com.openai.codex` | 控制器 WS 由桌面端 Node 进程直连 `chatgpt.com:443`、不经过本工具，且无法改道（见「远程控制」）→ 取决于桌面端的直连是否可达，诊断里有实测结果 |
 | 常驻多日后请求全部失败，日志成串 `curl: (77) error adding trust anchors` | 中继日志 | 旧版运行目录在 `%TEMP%` 被清理软件扫空（根证书/内核源码丢失）→ 重启即恢复，并升级到运行目录已移出临时目录的新版 |
